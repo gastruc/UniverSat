@@ -547,23 +547,14 @@ class Mlp(nn.Module):
         self.drop2 = nn.Dropout(drop_probs[1])
 
     def forward(self, x):
-        # if x to big and not training, do in chunks to save memory
-        if x.numel() > 2**24 and not torch.is_grad_enabled:
-            chunk_size = 2**24 // (x.numel() // x.shape[0]) # keep approx 1G elements per chunk
-            x_chunks = []
-            print(f"MLP chunking with {x.shape=} and {chunk_size=}")
-            for i in range(0, len(x), chunk_size):
-                x_chunk = x[i:i+chunk_size]
-                x_chunk = self.fc1(x_chunk)
-                x_chunk = self.act(x_chunk)
-                x_chunk = self.drop1(x_chunk)
-                x_chunk = self.norm(x_chunk)
-                x_chunk = self.fc2(x_chunk)
-                x_chunk = self.drop2(x_chunk)
-                x_chunks.append(x_chunk)
-            x = torch.cat(x_chunks, dim=0)
-            print(f"MLP chunking result: {x.shape=}")
-            return x
+        # Chunk tokens even when a single batch item exceeds the budget.
+        if not torch.is_grad_enabled() and x.numel() > 2**24:
+            size = max(1, 2**24 // x.shape[-1])
+            chunks = x.reshape(-1, x.shape[-1]).split(size)
+            return torch.cat([self._forward(chunk) for chunk in chunks]).view(*x.shape[:-1], -1)
+        return self._forward(x)
+
+    def _forward(self, x):
         x = self.fc1(x)
         x = self.act(x)
         x = self.drop1(x)

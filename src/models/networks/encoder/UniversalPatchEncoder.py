@@ -119,24 +119,29 @@ class UniversalPatchEncoder(nn.Module):
         self.predictor_norm = norm_layer(embed_dim)
         self.final_proj = nn.Linear(embed_dim, final_dim, bias=True)
 
+    def _spectral_coords(self, x, wavelengths):
+        values = [wv for wv in wavelengths if not isinstance(wv, str)]
+        if values:
+            embedded = self.spectral_embed(x.new_tensor(values).view(1, -1, 1))
+            if len(values) == len(wavelengths):
+                return embedded
+            bands = iter(embedded.split(1, dim=1))
+
+        # Keep learned sensor codes interleaved with continuous wavelengths.
+        return torch.cat([
+            getattr(self, f'Encoding_{wv}').view(1, 1, -1)
+            if isinstance(wv, str) else next(bands)
+            for wv in wavelengths
+        ], dim=1)
+
     def forward(self, x, modality, wavelengths, scale, dates, subpatch=1, res=1, masks:List[Mask]=None):
         B_o = x.shape[0]
         x = x.unsqueeze(-1)
 
-        coords_spectral_tensors = []
-        for i, wv in enumerate(wavelengths):
-            if type(wv) == str:
-                # Named channels (VV/VH/HH/.../DSM): a learned unit-variance code,
-                # matching the scale of the MPFourier wavelength embedding below.
-                coords_spectral_tensors.append(getattr(self, f'Encoding_{wv}').view(1, 1, -1))
-            else:
-                coords_spectral_tensors.append(self.spectral_embed(torch.tensor(wv, device=x.device, dtype=x.dtype).view(1, 1, 1)))
+        coords_spectral = self._spectral_coords(x, wavelengths).repeat(B_o, 1, 1)
 
-        coords_spectral = torch.cat(coords_spectral_tensors, dim=1)
-        coords_spectral = coords_spectral.repeat(x.shape[0], 1, 1)
-
-        x = self.embed(x)
-        x = to_scale(x, scale, res, subpatch)
+        # Fourier features are pointwise. Tile scalars before expanding channels.
+        x = self.embed(to_scale(x, scale, res, subpatch))
 
         B, T, C, S, s, D = x.shape
         P = B // B_o
@@ -175,7 +180,7 @@ class UniversalPatchEncoder(nn.Module):
                     x = x + cs.unsqueeze(1).unsqueeze(3) #len(masks) * B, T, C, S, D
                 x = x.permute(0, 1, 3, 2, 4)
                 x = x.flatten(0, 2)
-                x = blk(x)
+                x = _axis_block(blk, x)
                 coords_spectral = None
                 C = self.n_queries[i]
                 D = D * self.expand_dim[i]
@@ -191,9 +196,9 @@ class UniversalPatchEncoder(nn.Module):
                 else:
                     coords_temporal = coords_temporal[:, self.registers_temporal.shape[1]:]
                 if coords_temporal is not None:
-                    x = blk(x, coords=coords_temporal.repeat_interleave(C * S, dim=0))
+                    x = _axis_block(blk, x, coords=coords_temporal.repeat_interleave(C * S, dim=0))
                 else:
-                    x = blk(x)
+                    x = _axis_block(blk, x)
                 coords_temporal = None
                 T = self.n_queries[i]
                 D = D * self.expand_dim[i]
@@ -205,9 +210,9 @@ class UniversalPatchEncoder(nn.Module):
                 x = x.flatten(0, 2)
                 x = torch.cat([self.registers_spatial.repeat(B * T * C, 1, 1), x], dim=1)
                 if coords_spatial is not None:
-                    x = blk(x, coords=coords_spatial.repeat_interleave(T * C, dim=0))
+                    x = _axis_block(blk, x, coords=coords_spatial.repeat_interleave(T * C, dim=0))
                 else:
-                    x = blk(x)
+                    x = _axis_block(blk, x)
                 coords_spatial = None
                 S = self.n_queries[i]
                 D = D * self.expand_dim[i]
@@ -215,7 +220,7 @@ class UniversalPatchEncoder(nn.Module):
 
             elif self.order[i] == 'S1':
                 x = x.flatten(0, 3)
-                x = blk(x, coords=coords_sub_spatial.repeat_interleave(S * T * C, dim=0))
+                x = _axis_block(blk, x, coords=coords_sub_spatial.repeat_interleave(S * T * C, dim=0))
                 D = D * self.expand_dim[i]
                 x = x.view(B, T, C, S, 1, D).squeeze(4)
 
@@ -223,6 +228,22 @@ class UniversalPatchEncoder(nn.Module):
         x = self.final_proj(x)
         out['tokens'] = x
         return out
+
+
+_AXIS_CHUNK_ELEMS = 1 << 23
+
+
+def _axis_block(blk, x, coords=None):
+    """Bound attention scratch space across independent groups in eager inference."""
+    if torch.is_grad_enabled() or torch._dynamo.is_compiling() or x.numel() <= _AXIS_CHUNK_ELEMS:
+        return blk(x, coords=coords)
+
+    size = max(1, _AXIS_CHUNK_ELEMS // (x.shape[1] * x.shape[2]))
+    return torch.cat([
+        blk(x[i:i + size], coords=None if coords is None else coords[i:i + size])
+        for i in range(0, len(x), size)
+    ])
+
 
 def to_scale(x, scale, res, subpatch=1):
     """Tile a per-pixel feature map into (patch, sub-patch) grids.
@@ -249,6 +270,14 @@ def to_scale(x, scale, res, subpatch=1):
     """
     grid_size = max(int(scale * 10 / res), 1)
     B, T, C, H, W, D = x.shape
+
+    # Put patch and sub-patch axes in final order before the only copy.
+    if H % grid_size == W % grid_size == grid_size % subpatch == 0:
+        gs = grid_size // subpatch
+        hp, wp = H // grid_size, W // grid_size
+        x = x.reshape(B, T, C, hp, gs, subpatch, wp, gs, subpatch, D)
+        x = x.permute(0, 3, 6, 1, 2, 4, 7, 5, 8, 9)
+        return x.reshape(B * hp * wp, T, C, gs * gs, subpatch * subpatch, D)
 
     x = x.permute(0, 1, 2, 5, 3, 4)  # B, T, C, D, H, W
     x = x.unfold(4, grid_size, grid_size).unfold(5, grid_size, grid_size)
